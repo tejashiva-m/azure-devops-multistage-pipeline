@@ -1,0 +1,9 @@
+# Environment-specific configuration (one file per environment).
+# The matching Azure DevOps variable group (app-dev / app-qar / app-stage /
+# app-prod) carries the same values as pipeline variables.
+environment: dev
+resourceGroup: multistage-demo-dev-rg
+aksCluster: multistage-demo-dev-aks
+aksNamespace: dev
+replicas: 1
+logLevel: debug
