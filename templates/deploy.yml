@@ -1,0 +1,53 @@
+# Shared deploy steps, parameterised by environment.
+# Parameters come from the stage's variable group (app-<env>).
+parameters:
+  - name: environment
+    type: string
+
+steps:
+  # 1. Terraform plan / apply for this environment's infrastructure.
+  - task: TerraformInstaller@1
+    displayName: Install Terraform
+    inputs:
+      terraformVersion: 1.8.5
+
+  - script: |
+      cd terraform
+      terraform init
+      terraform plan -var="environment=${{ parameters.environment }}" -out=tfplan
+      terraform apply -auto-approve tfplan
+    displayName: Terraform plan & apply (${{ parameters.environment }})
+
+  # 2. Deploy the built image to AKS.
+  - task: Kubernetes@1
+    displayName: Deploy to AKS (${{ parameters.environment }})
+    inputs:
+      connectionType: Azure Resource Manager
+      azureSubscriptionEndpoint: azure-rm
+      azureResourceGroup: $(resourceGroup)
+      kubernetesCluster: $(aksCluster)
+      namespace: $(aksNamespace)
+      command: apply
+      useConfigurationFile: true
+      configurationFile: k8s/deployment.yaml
+      arguments: --set image.tag=$(Build.BuildId)
+
+  # 3. Deployment validation — fail the stage if /health is not 200.
+  - script: |
+      for i in $(seq 1 30); do
+        if curl -fsS "https://$(appName)-${{ parameters.environment }}.example.com/health" | grep -q '"status":"ok"'; then
+          echo "Health check passed."
+          exit 0
+        fi
+        echo "Waiting for healthy deployment... ($i/30)"
+        sleep 10
+      done
+      echo "##vso[task.logissue type=error]Health check failed after 5 minutes."
+      exit 1
+    displayName: Validate deployment (/health)
+
+  # 4. Rollback note: on validation failure the stage fails and the previous
+  #    ReplicaSet is still available. Roll back with:
+  #      kubectl rollout undo deployment/$(appName) -n $(aksNamespace)
+  #    then re-run the pipeline from the last good build. A runbook for this
+  #    lives in docs/rollback.md (see README).
