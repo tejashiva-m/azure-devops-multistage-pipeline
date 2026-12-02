@@ -1,0 +1,8 @@
+# Production config — note the higher replica count and the approval gate
+# on the prod stage in azure-pipelines.yml.
+environment: prod
+resourceGroup: multistage-demo-prod-rg
+aksCluster: multistage-demo-prod-aks
+aksNamespace: prod
+replicas: 3
+logLevel: info
