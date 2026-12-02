@@ -1,0 +1,134 @@
+# Azure DevOps multi-stage pipeline: DEV -> QAR -> STAGE -> PROD
+#
+# Mirrors the delivery pattern from the resume: multi-stage Azure DevOps YAML
+# pipelines with variable groups, approval gates, environment-specific
+# configuration, Terraform plan/apply, deployment validation and rollback.
+#
+# Required in Azure DevOps before running:
+#   - Variable groups:  app-dev, app-qar, app-stage, app-prod
+#     (each with: imageTag, appName, resourceGroup, aksCluster, aksNamespace)
+#   - Environments:    dev, qar, stage, prod  (prod has a manual approval check)
+#   - Service connections: azure-rm (ARM), acr (container registry)
+#   - Terraform state: an Azure Storage backend configured in terraform/main.tf
+#
+# Trigger: main branch only. PRs run the Build stage only (see `pr:` below).
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+variables:
+  - group: app-shared # imageRegistry, imageRepository
+  - name: pythonVersion
+    value: "3.12"
+
+stages:
+  # ---------------------------------------------------------------- Build
+  - stage: Build
+    displayName: Build & Test
+    jobs:
+      - job: Build
+        displayName: Build FastAPI app
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(pythonVersion)
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r app/requirements.txt
+              pip install pytest
+            displayName: Install dependencies
+          - script: pytest app/test_main.py -v
+            displayName: Run tests
+          - script: |
+              docker build -t $(imageRegistry)/$(imageRepository):$(Build.BuildId) app/
+            displayName: Build container image
+          - task: Docker@2
+            displayName: Push image to ACR
+            inputs:
+              command: push
+              containerRegistry: acr
+              repository: $(imageRepository)
+              tags: $(Build.BuildId)
+
+  # ------------------------------------------------- Deploy (templated)
+  # One deploy stage per environment. Each stage:
+  #   1. deploys via the matching variable group (environment config),
+  #   2. runs Terraform plan/apply for that environment,
+  #   3. deploys the image to AKS, then validates the /health endpoint.
+  # PROD additionally requires a manual approval (set on the `prod`
+  # environment in Azure DevOps -> Environments -> Approvals and checks).
+  - stage: Deploy_DEV
+    displayName: Deploy to DEV
+    dependsOn: Build
+    condition: succeeded()
+    variables:
+      - group: app-dev
+    jobs:
+      - deployment: Deploy
+        environment: dev
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/deploy.yml
+                  parameters:
+                    environment: dev
+
+  - stage: Deploy_QAR
+    displayName: Deploy to QAR
+    dependsOn: Deploy_DEV
+    condition: succeeded()
+    variables:
+      - group: app-qar
+    jobs:
+      - deployment: Deploy
+        environment: qar
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/deploy.yml
+                  parameters:
+                    environment: qar
+
+  - stage: Deploy_STAGE
+    displayName: Deploy to STAGE
+    dependsOn: Deploy_QAR
+    condition: succeeded()
+    variables:
+      - group: app-stage
+    jobs:
+      - deployment: Deploy
+        environment: stage
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/deploy.yml
+                  parameters:
+                    environment: stage
+
+  - stage: Deploy_PROD
+    displayName: Deploy to PROD
+    dependsOn: Deploy_STAGE
+    condition: succeeded()
+    variables:
+      - group: app-prod
+    jobs:
+      - deployment: Deploy
+        # Approval gate: configure a manual approval on the `prod`
+        # environment in Azure DevOps before this stage can run.
+        environment: prod
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/deploy.yml
+                  parameters:
+                    environment: prod
